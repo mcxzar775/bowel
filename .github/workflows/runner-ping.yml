@@ -1,0 +1,11 @@
+# One-shot check that GitHub-hosted runners start on this fork.
+name: Runner ping
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "ubuntu runner ok"
