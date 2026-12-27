@@ -24,12 +24,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var sleptAt: Date?
     private let log = OSLog(subsystem: "com.willingforce.bowel.tunnel", category: "tunnel")
 
+    /// Sideload tools rewrite the app id; the working App Group is the one
+    /// the app put in providerConfiguration, or group.<app id>, then the
+    /// identifier in the entitlements.
+    private func resolvedGroupID() -> String {
+        if let proto = protocolConfiguration as? NETunnelProviderProtocol,
+           let g = proto.providerConfiguration?["groupID"] as? String,
+           !g.isEmpty {
+            return g
+        }
+        if let bid = Bundle.main.bundleIdentifier {
+            let app = bid.hasSuffix(".tunnel") ? String(bid.dropLast(7)) : bid
+            let g = "group." + app
+            if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: g) != nil {
+                return g
+            }
+        }
+        return groupID
+    }
+
+    private func groupURL() -> URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: resolvedGroupID())
+    }
+
     /// The core's folder in the App Group: the app's data folder there
     /// (app_ios.go), where its core manager writes config.yaml and keeps the
     /// providers and rule sets the config names. On an Apple TV that is in
     /// the group's caches, the one part of it that may be written in.
     private var dir: URL {
-        let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID)!
+        let group = groupURL() ?? FileManager.default.temporaryDirectory
         #if os(tvOS)
             let d = group.appendingPathComponent("Library/Caches/Bowel/core")
         #else
@@ -40,6 +63,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        guard groupURL() != nil else {
+            let g = resolvedGroupID()
+            let err = NSError(domain: "bowel", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "没有 App Group \(g)，签名未包含应用组",
+            ])
+            failed("group", err)
+            completionHandler(err)
+            return
+        }
         startSampler()
         watchMemoryPressure()
         let s = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
@@ -202,11 +234,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// The memory log, for measuring on a device: a line every sampleEvery
     /// seconds and one for each event. It is in the group's caches, where
     /// `devicectl device copy from` may read it.
-    private let memLog: URL = {
-        let d = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID)!.appendingPathComponent("Library/Caches")
+    private var memLog: URL {
+        let d = (groupURL() ?? FileManager.default.temporaryDirectory).appendingPathComponent("Library/Caches")
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d.appendingPathComponent("tunnel-mem.jsonl")
-    }()
+    }
     private static let sampleEvery = 10
     private static let memLogLimit: UInt64 = 2 << 20
     /// iOS ends the extension at its limit without a warning: with less than

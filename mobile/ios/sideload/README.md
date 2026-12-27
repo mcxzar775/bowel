@@ -25,14 +25,17 @@ GitHub Actions 工作流 **iOS unsigned IPA** 产出未签名的 `bowel-<version
 ## 2. 全能签签名
 
 1. 把 IPA 导入全能签。
-2. 导入 `entitlements.plist`。
-3. **不要改 Bundle ID**（除非打包时你已经改过）。必须保持：
+2. 导入 `entitlements.plist`（主应用和 **PlugIns/PacketTunnel.appex** 都要导入这一份）。
+3. 打开「同步修改扩展 Bundle ID」或等价选项：插件必须是 `主应用BundleID.tunnel`。
+4. **不要改 Bundle ID**（除非打包时你已经改过）。默认必须保持：
    - App：`com.willingforce.bowel`
    - Packet Tunnel：`com.willingforce.bowel.tunnel`
-   - App Group：`group.com.willingforce.bowel`
-4. 用你的证书签名并安装。
+   - App Group：`group.com.willingforce.bowel`（若全能签改了主应用 ID，App Group 改成 `group.` + 新的主应用 ID，主应用和插件一致）
+5. 用带 **网络扩展 / packet-tunnel-provider** 的证书签名并安装。签名后打开 IPA 检查 `Payload/*.app/PlugIns/PacketTunnel.appex` 还在。
 
-Packet Tunnel 需要证书 / 描述文件包含 `packet-tunnel-provider`。个人免费 Apple ID 通常签不出可用的 Network Extension；带该权限的企业证书、付费 Apple Developer 的 Ad Hoc / Development 描述文件，或 TrollStore 才有机会拉起系统 VPN。安装成功但连接时提示缺少 VPN 权限，是签名权限问题，不是 IPA 没编出来。
+Packet Tunnel 需要证书 / 描述文件包含 `packet-tunnel-provider`。个人免费 Apple ID 通常签不出可用的 Network Extension；带该权限的企业证书、付费 Apple Developer 的 Ad Hoc / Development 描述文件，或 TrollStore 才有机会拉起系统 VPN。
+
+打开接管时如果弹出「VPN连线时段失败，因为发生内部错误」，是系统没能启动 PacketTunnel 插件，不是订阅或节点坏了。按上面第 2–5 步重签：插件没签上、没导入权限、Bundle ID 和 App Group 对不上，都会是这句系统报错。安装成功但连接时提示缺少 VPN 权限，同样是签名权限问题，不是 IPA 没编出来。
 
 ## 3. 用自己的 Apple 开发者账号签
 

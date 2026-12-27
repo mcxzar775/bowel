@@ -15,6 +15,36 @@ let flutterPrefsKey = "bowel.prefs"
 /// Where Keep's data is, in the app's own UserDefaults.
 let keptKey = "bowel.kept"
 
+/// The App Group that actually exists after signing. Sideload tools rewrite
+/// the bundle id; the injected group is then group.<app id>, not the default.
+func resolvedGroupID() -> String {
+    var candidates: [String] = []
+    if let id = Bundle.main.bundleIdentifier {
+        candidates.append("group." + id)
+    }
+    candidates.append(groupID)
+    var seen = Set<String>()
+    for g in candidates where seen.insert(g).inserted {
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: g) != nil {
+            return g
+        }
+    }
+    return candidates[0]
+}
+
+/// The PacketTunnel.appex identifier as signed, which 全能签 may rename.
+func tunnelPluginID() -> String {
+    if let dir = Bundle.main.builtInPlugInsURL,
+       let urls = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+        for u in urls where u.pathExtension == "appex" {
+            if let id = Bundle(url: u)?.bundleIdentifier, !id.isEmpty {
+                return id
+            }
+        }
+    }
+    return (Bundle.main.bundleIdentifier ?? "com.willingforce.bowel") + ".tunnel"
+}
+
 func makeVPN() throws -> any VPN { TunnelVPN() }
 
 final class TunnelVPN: VPN, @unchecked Sendable {
@@ -25,15 +55,14 @@ final class TunnelVPN: VPN, @unchecked Sendable {
     /// Whether the tunnel was seen connecting or up since it was last off.
     private var live = false
 
-    /// The extension's identifier: the app's and ".tunnel", as mygo names it
-    /// in the development app too (<app>.dev.tunnel).
-    private var tunnelID: String { (Bundle.main.bundleIdentifier ?? "com.willingforce.bowel") + ".tunnel" }
+    /// The extension's identifier: the appex in this bundle, else the app's and ".tunnel".
+    private var tunnelID: String { tunnelPluginID() }
 
     func groupDir() -> String {
         #if targetEnvironment(simulator)
             return "" // no App Group without signing, and no tunnel to share it with
         #else
-            guard let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) else { return "" }
+            guard let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: resolvedGroupID()) else { return "" }
             #if os(tvOS)
                 // The tunnel looks there too (PacketTunnelProvider.swift).
                 return group.appendingPathComponent("Library/Caches/Bowel").path
@@ -55,6 +84,18 @@ final class TunnelVPN: VPN, @unchecked Sendable {
 
     func start(onDemand: Bool) async throws {
         lock.withLock { stopAsked = false }
+        #if !targetEnvironment(simulator)
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: resolvedGroupID()) == nil {
+            throw NSError(domain: "bowel", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "签名没有 App Group，VPN 扩展无法启动。全能签请导入 entitlements.plist，主应用和 PacketTunnel 插件用同一份；插件 Bundle ID 必须是 主应用ID.tunnel；证书要包含 packet-tunnel-provider。",
+            ])
+        }
+        if Bundle.main.builtInPlugInsURL == nil {
+            throw NSError(domain: "bowel", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "安装包里没有 VPN 插件 PacketTunnel。全能签签名时不要删 PlugIns。",
+            ])
+        }
+        #endif
         let m = try await saved(onDemand: onDemand)
         try m.connection.startVPNTunnel()
     }
@@ -119,7 +160,9 @@ final class TunnelVPN: VPN, @unchecked Sendable {
     /// The saved configuration, nil when there is none yet.
     private func loaded() async throws -> NETunnelProviderManager? {
         if let m = lock.withLock({ manager }) { return m }
-        let m = try await NETunnelProviderManager.loadAllFromPreferences().first
+        let wanted = tunnelID
+        let all = try await NETunnelProviderManager.loadAllFromPreferences()
+        let m = all.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == wanted } ?? all.first
         lock.withLock { manager = m }
         return m
     }
@@ -127,10 +170,15 @@ final class TunnelVPN: VPN, @unchecked Sendable {
     /// The configuration, saved and loaded again: saving is what makes iOS
     /// ask the user the first time, and starting fails until it is loaded.
     private func saved(onDemand: Bool) async throws -> NETunnelProviderManager {
-        let m = try await NETunnelProviderManager.loadAllFromPreferences().first ?? NETunnelProviderManager()
+        let wanted = tunnelID
+        let all = try await NETunnelProviderManager.loadAllFromPreferences()
+        let m = all.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == wanted }
+            ?? all.first
+            ?? NETunnelProviderManager()
         let proto = m.protocolConfiguration as? NETunnelProviderProtocol ?? NETunnelProviderProtocol()
-        proto.providerBundleIdentifier = tunnelID
+        proto.providerBundleIdentifier = wanted
         proto.serverAddress = "Bowel"
+        proto.providerConfiguration = ["groupID": resolvedGroupID()]
         m.protocolConfiguration = proto
         m.localizedDescription = "Bowel"
         m.isEnabled = true
