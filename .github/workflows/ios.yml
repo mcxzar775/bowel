@@ -31,7 +31,9 @@ permissions:
 
 jobs:
   ios:
-    runs-on: macos-26
+    # macos-latest is macOS 26 / Xcode 26+, which AppIcon.icon needs.
+    # The pinned macos-26 label sat in queue with no runner on this account.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
 
