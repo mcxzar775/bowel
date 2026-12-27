@@ -1,0 +1,161 @@
+# Builds the iOS app from the same MyGo + gomobile tunnel as upstream.
+# Official Release only builds iOS on a manual run of that whole workflow,
+# and never publishes the IPA. This job is the fork's iOS packaging path:
+# an unsigned .ipa for you to sign (全能签 / ESign / TrollStore / your cert).
+#
+# Actions → iOS unsigned IPA → Run workflow
+#
+# Optional repository variable:
+#   IOS_BUNDLE_ID     App ID you registered (default: com.willingforce.bowel)
+# Optional secrets, only if GitHub should codesign instead of 全能签:
+#   IOS_P12_BASE64    Apple Distribution / Ad Hoc / Developer certificate
+#   IOS_P12_PASSWORD
+#   IOS_PROFILE_APP   base64 of the app .mobileprovision
+#   IOS_PROFILE_TUNNEL  base64 of the PacketTunnel .mobileprovision
+name: iOS unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "App Bundle ID（全能签请保持默认；有自己的 Apple 开发者账号再改成你的 App ID）"
+        required: true
+        default: "com.willingforce.bowel"
+      publish_release:
+        description: "Attach IPA to a GitHub Release (tag ios-vVERSION)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  ios:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            mobile/bridge/go.sum
+
+      - name: Resolve version and bundle ID
+        id: meta
+        env:
+          INPUT_BUNDLE_ID: ${{ github.event.inputs.bundle_id }}
+        run: |
+          version="$(jq -r .version mygo.json)"
+          bundle="${INPUT_BUNDLE_ID:-${{ vars.IOS_BUNDLE_ID }}}"
+          bundle="${bundle:-com.willingforce.bowel}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "bundle_id=$bundle" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=bowel-$version-ios-unsigned.ipa" >> "$GITHUB_OUTPUT"
+
+      - name: Set bundle ID and App Group
+        env:
+          BUNDLE_ID: ${{ steps.meta.outputs.bundle_id }}
+        run: python3 scripts/ios-set-ids.py "$BUNDLE_ID"
+
+      - name: Fetch the core's notices and the geo data
+        env:
+          GOOS: ios
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/fetch-core.sh
+
+      - name: Build the VPN tunnel
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: ./mobile/ios/build-tunnel.sh device
+
+      - name: Make the build the unsigned iOS app
+        run: |
+          jq --arg build "$GITHUB_RUN_NUMBER" \
+            '.ios += {distribution: "unsigned", buildNumber: $build, extensions: [{path: "build/tunnel/device/PacketTunnel.appex"}]}' \
+            mygo.json >"$RUNNER_TEMP/mygo.json"
+          mv "$RUNNER_TEMP/mygo.json" mygo.json
+
+      - name: Build the app, unsigned
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          IPA_NAME: ${{ steps.meta.outputs.ipa_name }}
+        run: |
+          go tool mygo build -platform ios .
+          mkdir -p dist
+          mv "build/ios-arm64/bowel-$VERSION.ipa" "dist/$IPA_NAME"
+          cp mobile/ios/Bowel.entitlements dist/entitlements.plist
+          cp mobile/ios/PacketTunnel/PacketTunnel.entitlements dist/tunnel.entitlements.plist
+          cp mobile/ios/sideload/README.md dist/README.md
+          shasum -a 256 "dist/$IPA_NAME" | tee dist/SHA256SUMS
+
+      - name: Check the app's IDs and files
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          IPA_NAME: ${{ steps.meta.outputs.ipa_name }}
+          BUNDLE_ID: ${{ steps.meta.outputs.bundle_id }}
+        run: |
+          ipa="dist/$IPA_NAME"
+          x="$RUNNER_TEMP/ipa"
+          unzip -q "$ipa" -d "$x"
+          app="$(ls -d "$x"/Payload/*.app)"
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = "$BUNDLE_ID"
+          test "$(plutil -extract CFBundleIdentifier raw "$app/PlugIns/PacketTunnel.appex/Info.plist")" = "$BUNDLE_ID.tunnel"
+          for f in licenses/mihomo/LICENSE geo/GeoSite.dat geo/GeoIP.dat PlugIns/PacketTunnel.appex; do
+            test -e "$app/$f" || { echo "$ipa has no $f" >&2; exit 1; }
+          done
+          echo "app=$(basename "$app")" >> "$GITHUB_OUTPUT"
+          ls -lh "$ipa"
+          echo "Bundle ID: $BUNDLE_ID / $BUNDLE_ID.tunnel"
+
+      - name: Sign with repository certificate
+        env:
+          IOS_P12_BASE64: ${{ secrets.IOS_P12_BASE64 }}
+          IOS_P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          IOS_PROFILE_APP: ${{ secrets.IOS_PROFILE_APP }}
+          IOS_PROFILE_TUNNEL: ${{ secrets.IOS_PROFILE_TUNNEL }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IPA_NAME: ${{ steps.meta.outputs.ipa_name }}
+        run: |
+          python3 scripts/ios-resign.py \
+            --ipa "dist/$IPA_NAME" \
+            --out "dist/bowel-$VERSION-ios-signed.ipa"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-unsigned-ipa
+          if-no-files-found: error
+          path: |
+            dist/*.ipa
+            dist/*.plist
+            dist/README.md
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: ${{ github.event.inputs.publish_release != 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUNDLE_ID: ${{ steps.meta.outputs.bundle_id }}
+        run: |
+          tag="ios-v${VERSION}"
+          notes="Unsigned iOS IPA for self-signing (全能签 / ESign / your Apple cert).
+
+          - Needs iOS 17 or later, arm64
+          - App ID: \`$BUNDLE_ID\`
+          - Tunnel ID: \`$BUNDLE_ID.tunnel\`
+          - App Group: \`group.$BUNDLE_ID\`
+          - Do not change those IDs when signing, or the VPN extension will not start
+          - Packet tunnel requires a certificate that includes \`packet-tunnel-provider\`
+
+          Built from \`${GITHUB_SHA:0:7}\` by workflow run $GITHUB_RUN_NUMBER.
+          See \`mobile/ios/sideload/README.md\`."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.ipa dist/*.plist dist/SHA256SUMS --clobber
+          else
+            gh release create "$tag" dist/*.ipa dist/*.plist dist/SHA256SUMS \
+              --target "$GITHUB_SHA" \
+              --title "bowel iOS $VERSION (unsigned)" \
+              --notes "$notes"
+          fi
